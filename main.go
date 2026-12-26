@@ -1,54 +1,58 @@
 package main
 
 import (
+	"archive/zip"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
 func main() {
-	// Command-line flags
-	listFiles := flag.Bool("l", false, "List files in remote .zip file")
-	recreateStructure := flag.Bool("f", false, "Recreate folder structure from .zip file when extracting")
-	writeStdout := flag.Bool("o", false, "Write files to stdout")
-	flag.Parse()
+	os.Exit(run())
+}
 
-	args := flag.Args()
-	if len(args) < 1 {
-		fmt.Fprintf(os.Stderr, "Usage: unzip-http [-l] [-f] [-o] <url> [filenames...]\n")
-		fmt.Fprintf(os.Stderr, "\nExtract individual files from .zip files over http without downloading the entire archive.\n\n")
-		fmt.Fprintf(os.Stderr, "Options:\n")
-		fmt.Fprintf(os.Stderr, "  -l    List files in remote .zip file (default if no filenames given)\n")
-		fmt.Fprintf(os.Stderr, "  -f    Recreate folder structure from .zip file when extracting\n")
-		fmt.Fprintf(os.Stderr, "  -o    Write files to stdout\n")
-		os.Exit(1)
+func run() int {
+	listFiles := flag.Bool("l", false, "List files (default without filenames)")
+	recreateStructure := flag.Bool("f", false, "Recreate the folder structure of the ZIP")
+	writeStdout := flag.Bool("o", false, "Write extracted data to stdout")
+	blockMiB := flag.Int("block-mib", defaultBlockMiB, fmt.Sprintf("Read-ahead size in MiB (1-%d)", maxBlockMiB))
+	showStats := flag.Bool("stats", false, "Print HTTP block sizes and speeds to stderr")
+	flag.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage: unzip-http [options] <url> [filenames...]")
+		flag.PrintDefaults()
 	}
-
-	url := args[0]
-	filenames := args[1:]
-
-	// Create RemoteZipFile
-	rzf, err := NewRemoteZipFile(url)
+	flag.Parse()
+	if flag.NArg() == 0 {
+		flag.Usage()
+		return 1
+	}
+	var stats io.Writer
+	if *showStats {
+		stats = os.Stderr
+	}
+	rzf, err := openRemoteZip(flag.Arg(0), *blockMiB, stats)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		return 1
 	}
 	defer rzf.Close()
 
-	// If no filenames provided or -l flag is set, list files
-	if *listFiles || len(filenames) == 0 {
+	if *listFiles || flag.NArg() == 1 {
 		listZipContents(rzf)
-		return
+		return 0
 	}
 
-	// Extract requested files
-	for _, pattern := range filenames {
+	status := 0
+	for _, pattern := range flag.Args()[1:] {
 		if err := extractFiles(rzf, pattern, *recreateStructure, *writeStdout); err != nil {
 			fmt.Fprintf(os.Stderr, "Error extracting %s: %v\n", pattern, err)
+			status = 1
 		}
 	}
+	return status
 }
 
 func listZipContents(rzf *RemoteZipFile) {
@@ -65,60 +69,65 @@ func listZipContents(rzf *RemoteZipFile) {
 
 func extractFiles(rzf *RemoteZipFile, pattern string, recreateStructure, writeStdout bool) error {
 	matched := false
-
 	for _, f := range rzf.Files() {
-		// Normalize the file name from the ZIP (always uses forward slashes)
-		normalizedName := filepath.FromSlash(f.Name)
-		
-		// Simple pattern matching (supports * wildcard)
-		if matchPattern(pattern, f.Name) || matchPattern(pattern, normalizedName) {
-			matched = true
-
-			if f.FileInfo().IsDir() {
-				continue
-			}
-
-			if writeStdout {
-				// Write to stdout
-				data, err := rzf.Extract(f.Name)
-				if err != nil {
-					return fmt.Errorf("failed to extract %s: %w", f.Name, err)
-				}
-				os.Stdout.Write(data)
-			} else {
-				// Write to file
-				outputPath := normalizedName
-				if !recreateStructure {
-					outputPath = filepath.Base(normalizedName)
-				}
-
-				// Create directory structure if needed
-				dir := filepath.Dir(outputPath)
-				if dir != "." && dir != "" {
-					if err := os.MkdirAll(dir, 0755); err != nil {
-						return fmt.Errorf("failed to create directory %s: %w", dir, err)
-					}
-				}
-
-				fmt.Fprintf(os.Stderr, "Extracting %s...\n", f.Name)
-
-				data, err := rzf.Extract(f.Name)
-				if err != nil {
-					return fmt.Errorf("failed to extract %s: %w", f.Name, err)
-				}
-
-				if err := os.WriteFile(outputPath, data, 0644); err != nil {
-					return fmt.Errorf("failed to write %s: %w", outputPath, err)
-				}
-			}
+		if !matchPattern(pattern, f.Name) {
+			continue
+		}
+		matched = true
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		if err := extractFile(rzf, f, recreateStructure, writeStdout); err != nil {
+			return fmt.Errorf("%s: %w", f.Name, err)
 		}
 	}
-
 	if !matched {
 		return fmt.Errorf("no files matched pattern: %s", pattern)
 	}
-
 	return nil
+}
+
+func extractFile(rzf *RemoteZipFile, f *zip.File, recreateStructure, writeStdout bool) error {
+	rc, err := rzf.openFile(f)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	if writeStdout {
+		_, err := io.Copy(os.Stdout, rc)
+		return err
+	}
+	output := filepath.FromSlash(f.Name)
+	if !recreateStructure {
+		output = filepath.Base(output)
+	}
+	if !filepath.IsLocal(output) || filepath.Clean(output) == "." {
+		return fmt.Errorf("invalid output path %q", output)
+	}
+	fmt.Fprintf(os.Stderr, "Extracting %s...\n", f.Name)
+	return writeFile(output, rc)
+}
+
+// Publish only after archive/zip reaches EOF and completes its checksum check.
+func writeFile(output string, src io.Reader) error {
+	dir := filepath.Dir(output)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(dir, ".unzip-http-*.part")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, copyErr := io.Copy(file, src)
+	closeErr := file.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(file.Name(), output)
 }
 
 // Simple pattern matching with * wildcard support
@@ -126,7 +135,7 @@ func matchPattern(pattern, name string) bool {
 	// Normalize both pattern and name to use forward slashes for comparison
 	pattern = filepath.ToSlash(pattern)
 	name = filepath.ToSlash(name)
-	
+
 	if pattern == name {
 		return true
 	}

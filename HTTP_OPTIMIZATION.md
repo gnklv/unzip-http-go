@@ -1,61 +1,43 @@
-# HTTP Connection Optimization
+# HTTP range reads
 
-## How it works
+The latency cost of extracting an entry depends on how many times the client
+waits for the server to respond. Keeping a connection open helps, but each GET
+still takes a round trip. A ZIP decoder can issue thousands of small reads for
+just a few MiB of compressed data.
 
-The Go implementation now optimizes HTTP connections through:
+## Read-ahead
 
-### 1. Connection Pooling
-```go
-MaxIdleConns:        10,
-MaxIdleConnsPerHost: 10,
-```
-- Maintains up to 10 idle connections per host
-- Reuses connections instead of creating new ones for each request
+1. A HEAD request obtains the size and, when available, a strong ETag.
+2. Go's archive/zip reads the end record and central directory through a
+   ReaderAt. Reads for metadata and local headers use windows of up to 32 KiB.
+3. Opening an entry supplies a hint based on its data offset, compressed length
+   and optional data descriptor. Reads inside this range use a larger window
+   (4 MiB by default). The last window is shortened to fit.
+4. The reader keeps one window and serves small requests from it. Alternating
+   between entries can evict the cache. Concurrent reads are serialized.
+5. The CLI streams decompressed bytes into a temporary file in the destination
+   directory. It renames the file after the ZIP reader reaches EOF successfully.
+   Stdout streams directly, so a failed command can leave bytes in a pipeline.
 
-### 2. HTTP Keep-Alive
-```go
-DisableKeepAlives: false,
-IdleConnTimeout:   90 * time.Second,
-```
-- Keeps TCP connections open for 90 seconds
-- Server responds with `Connection: keep-alive` header
-- Same TCP connection is reused for multiple HTTP requests
+A metadata probe can read a small portion of an adjacent entry. Very small
+archives may fit in one request. ZIP metadata, decompression buffers and the
+in-memory Extract helper are separate from the window size.
 
-### 3. Compression Handling
-```go
-DisableCompression: true,
-```
-- We disable automatic compression because ZIP files are already compressed
-- Prevents double-compression overhead
+## Network behavior
 
-## Expected Behavior
+Each GET must return 206 and a matching Content-Range. If the HEAD response
+supplied a strong ETag, subsequent requests use If-Match. The client discards
+a failed block and reports the error. It never falls back to a full GET.
+A slow connection can keep transferring a block while bytes are arriving.
+A socket read with no progress for two minutes times out.
 
-For a typical use case:
-1. **HEAD request** - Establish connection, get file size
-2. **GET request (range)** - Reuse connection, download EOCD
-3. **Multiple GET requests** - All reuse the same TCP connection for extracting files
+Use `-stats` to see each completed GET, elapsed time, speed and cumulative
+bytes on stderr. These sizes refer to compressed archive bytes, including ZIP
+metadata. Use `-block-mib N` to select an integer from 1 to 32. Larger windows
+reduce round trips but consume more memory and delay the first bytes of output.
 
-This means:
-- ✅ **Single TCP connection** for all operations (if server supports Keep-Alive)
-- ✅ **Faster subsequent requests** (no TCP handshake overhead)
-- ✅ **Lower server load** (fewer connections)
+## Verification
 
-## Verifying Connection Reuse
-
-You can verify connection reuse with packet capture:
-```bash
-# On Windows with Wireshark or on Linux:
-tcpdump -i any host example.com
-
-# Look for TCP handshakes (SYN/SYN-ACK/ACK)
-# You should see only ONE handshake for the entire session
-```
-
-## Server Requirements
-
-The remote HTTP server must support:
-- `Accept-Ranges: bytes` (required for range requests)
-- `Connection: keep-alive` (recommended, most servers support this)
-- HTTP/1.1 persistent connections (standard)
-
-Most modern web servers (nginx, Apache, IIS, S3, etc.) support all of these by default.
+Run `go test -race ./...` locally. TestBoundedExtraction serves a generated
+archive on loopback, checks extracted bytes and bounds the request count and
+the volume of data fetched. Timing depends on latency and available bandwidth.

@@ -14,6 +14,7 @@ func ExampleUsage() {
 		log.Fatal(err)
 	}
 
+	defer rzf.Close()
 	files := rzf.List()
 	fmt.Printf("Found %d files:\n", len(files))
 	for _, name := range files {
@@ -46,11 +47,4 @@ func ExampleUsage() {
 
 	// Read from rc as needed...
 	fmt.Println("File opened successfully")
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

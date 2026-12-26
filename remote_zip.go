@@ -2,152 +2,96 @@ package main
 
 import (
 	"archive/zip"
-	"bytes"
+	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
-// RemoteZipFile represents a ZIP file accessed via HTTP
-type RemoteZipFile struct {
-	URL        string
-	httpClient *http.Client
-	size       int64
-	files      []*zip.File
-	reader     *zip.Reader
+const (
+	mib             = 1 << 20
+	defaultBlockMiB = 4
+	maxBlockMiB     = 32
+)
+
+// Apply the timeout to each blocking read so a slow but active transfer
+// can finish even when one large block takes several minutes to arrive.
+type idleTimeoutConn struct{ net.Conn }
+
+func (c idleTimeoutConn) Read(p []byte) (int, error) {
+	if err := c.SetReadDeadline(time.Now().Add(2 * time.Minute)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Read(p)
 }
 
-// NewRemoteZipFile creates a new RemoteZipFile instance
-func NewRemoteZipFile(url string) (*RemoteZipFile, error) {
-	// Create HTTP client with connection pooling and keep-alive
-	transport := &http.Transport{
-		MaxIdleConns:        10,
-		MaxIdleConnsPerHost: 10,
-		IdleConnTimeout:     90 * time.Second,
-		DisableKeepAlives:   false,
-		DisableCompression:  true, // We handle compression ourselves
-	}
-	
-	rzf := &RemoteZipFile{
-		URL: url,
-		httpClient: &http.Client{
-			Transport: transport,
-			Timeout:   30 * time.Second,
+func newHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 30 * time.Second}
+	return &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return idleTimeoutConn{conn}, nil
 		},
-	}
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		DisableCompression:    true,
+	}}
+}
 
-	// Get the file size
-	resp, err := rzf.httpClient.Head(url)
+// RemoteZipFile uses archive/zip for both the central directory and extraction.
+type RemoteZipFile struct {
+	URL    string
+	source *remoteReaderAt
+	files  []*zip.File
+}
+
+func NewRemoteZipFile(url string) (*RemoteZipFile, error) {
+	return openRemoteZip(url, defaultBlockMiB, nil)
+}
+
+func openRemoteZip(url string, blockMiB int, stats io.Writer) (*RemoteZipFile, error) {
+	if blockMiB < 1 || blockMiB > maxBlockMiB {
+		return nil, fmt.Errorf("block-mib must be between 1 and %d", maxBlockMiB)
+	}
+	client := newHTTPClient()
+	resp, err := client.Head(url)
 	if err != nil {
+		client.CloseIdleConnections()
 		return nil, fmt.Errorf("failed to get file info: %w", err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.ContentLength <= 0 {
+		client.CloseIdleConnections()
+		return nil, fmt.Errorf("cannot determine archive size (HEAD %s, length %d)", resp.Status, resp.ContentLength)
+	}
+	source := &remoteReaderAt{
+		client: client, url: url, size: resp.ContentLength,
+		blockSize: blockMiB * mib, stats: stats,
+	}
+	if tag := resp.Header.Get("ETag"); strings.HasPrefix(tag, "\"") {
+		source.etag = tag
 	}
 
-	// Check if server supports range requests
-	if resp.Header.Get("Accept-Ranges") != "bytes" {
-		return nil, fmt.Errorf("server does not support range requests")
-	}
-
-	rzf.size = resp.ContentLength
-	if rzf.size <= 0 {
-		return nil, fmt.Errorf("could not determine file size")
-	}
-
-	// Read the central directory
-	if err := rzf.readCentralDirectory(); err != nil {
+	// archive/zip already locates and checks the end record, including ZIP64.
+	reader, err := zip.NewReader(source, source.size)
+	if err != nil {
+		client.CloseIdleConnections()
 		return nil, fmt.Errorf("failed to read central directory: %w", err)
 	}
-
-	return rzf, nil
+	return &RemoteZipFile{URL: url, source: source, files: reader.File}, nil
 }
 
-// Close closes the HTTP client and cleans up resources
 func (rzf *RemoteZipFile) Close() {
-	if rzf.httpClient != nil && rzf.httpClient.Transport != nil {
-		if transport, ok := rzf.httpClient.Transport.(*http.Transport); ok {
-			transport.CloseIdleConnections()
-		}
-	}
+	rzf.source.client.CloseIdleConnections()
 }
 
-// getRange retrieves a specific byte range from the remote file
-func (rzf *RemoteZipFile) getRange(start, end int64) ([]byte, error) {
-	req, err := http.NewRequest("GET", rzf.URL, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end-1))
-
-	resp, err := rzf.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
-	}
-
-	return io.ReadAll(resp.Body)
-}
-
-// readCentralDirectory reads the ZIP central directory from the end of the file
-func (rzf *RemoteZipFile) readCentralDirectory() error {
-	// ZIP files have the End of Central Directory (EOCD) record at the end
-	// We'll read the last 64KB to be safe (accounts for comments)
-	searchSize := int64(65536)
-	if searchSize > rzf.size {
-		searchSize = rzf.size
-	}
-
-	// Read the end of the file
-	endData, err := rzf.getRange(rzf.size-searchSize, rzf.size)
-	if err != nil {
-		return err
-	}
-
-	// Find the End of Central Directory signature (0x06054b50)
-	eocdSignature := []byte{0x50, 0x4b, 0x05, 0x06}
-	eocdPos := -1
-	for i := len(endData) - 22; i >= 0; i-- {
-		if bytes.Equal(endData[i:i+4], eocdSignature) {
-			eocdPos = i
-			break
-		}
-	}
-
-	if eocdPos < 0 {
-		return fmt.Errorf("could not find End of Central Directory record")
-	}
-
-	// Parse EOCD to find central directory location
-	eocd := endData[eocdPos:]
-	if len(eocd) < 22 {
-		return fmt.Errorf("EOCD record too short")
-	}
-
-	// Create a custom ReaderAt that can read from remote ranges
-	readerAt := &remoteReaderAt{rzf: rzf}
-
-	// Parse the ZIP structure
-	zipReader, err := zip.NewReader(readerAt, rzf.size)
-	if err != nil {
-		return err
-	}
-
-	rzf.reader = zipReader
-	rzf.files = zipReader.File
-
-	return nil
-}
-
-// List returns a list of file names in the ZIP archive
 func (rzf *RemoteZipFile) List() []string {
 	names := make([]string, len(rzf.files))
 	for i, f := range rzf.files {
@@ -156,43 +100,43 @@ func (rzf *RemoteZipFile) List() []string {
 	return names
 }
 
-// Files returns the list of files in the ZIP archive
 func (rzf *RemoteZipFile) Files() []*zip.File {
 	return rzf.files
 }
 
-// Open opens a file from the ZIP archive and returns a ReadCloser
+func (rzf *RemoteZipFile) openFile(f *zip.File) (io.ReadCloser, error) {
+	// DataOffset reads the local header. Open reuses it from the small cache.
+	start, err := f.DataOffset()
+	if err != nil {
+		return nil, err
+	}
+	if start < 0 || start > rzf.source.size || f.CompressedSize64 > uint64(rzf.source.size-start) {
+		return nil, zip.ErrFormat
+	}
+	end := start + int64(f.CompressedSize64)
+	// With bit 3 set, archive/zip also reads a data descriptor after the payload.
+	if f.Flags&8 != 0 {
+		end += min(int64(16), rzf.source.size-end)
+	}
+	rzf.source.setReadAhead(start, end)
+	return f.Open()
+}
+
 func (rzf *RemoteZipFile) Open(name string) (io.ReadCloser, error) {
 	for _, f := range rzf.files {
 		if f.Name == name {
-			return f.Open()
+			return rzf.openFile(f)
 		}
 	}
-
 	return nil, fmt.Errorf("file not found: %s", name)
 }
 
-// Extract extracts a file to the specified output path
+// Extract returns the whole file in memory. The CLI streams via openFile instead.
 func (rzf *RemoteZipFile) Extract(name string) ([]byte, error) {
 	rc, err := rzf.Open(name)
 	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
-
 	return io.ReadAll(rc)
-}
-
-// remoteReaderAt implements io.ReaderAt for remote ZIP file access
-type remoteReaderAt struct {
-	rzf *RemoteZipFile
-}
-
-func (r *remoteReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
-	data, err := r.rzf.getRange(off, off+int64(len(p)))
-	if err != nil {
-		return 0, err
-	}
-	copy(p, data)
-	return len(data), nil
 }

@@ -1,11 +1,13 @@
 # unzip-http-go
 
-Go implementation of [unzip-http](https://github.com/saulpw/unzip-http) - Extract individual files from .zip files over HTTP without downloading the entire archive.
+This fork of [psct/unzip-http-go](https://github.com/psct/unzip-http-go)
+buffers HTTP range reads to reduce round trips when extracting files from remote
+ZIP archives. See [HTTP range reads](HTTP_OPTIMIZATION.md) for details.
 
 ## Features
 
 - Extract single files from remote ZIP archives using HTTP range requests
-- List contents of remote ZIP files without downloading
+- List entries from the ZIP central directory
 - Support for wildcard patterns
 - Write to stdout or extract to disk
 - Recreate folder structure or flatten to current directory
@@ -13,18 +15,12 @@ Go implementation of [unzip-http](https://github.com/saulpw/unzip-http) - Extrac
 ## Requirements
 
 - Go 1.21 or higher
-- HTTP server must send `Accept-Ranges: bytes` and `Content-Length` headers (most do)
+- The server must provide a size via HEAD and honor byte ranges with 206 and Content-Range
 
 ## Installation
 
 ```bash
 go build -o unzip-http
-```
-
-Or install directly:
-
-```bash
-go install github.com/unzip-http-go@latest
 ```
 
 ## Usage
@@ -35,8 +31,11 @@ go install github.com/unzip-http-go@latest
 # List files in remote ZIP
 unzip-http -l https://example.com/archive.zip
 
-# Extract specific file
+# Extract with 4 MiB blocks by default
 unzip-http https://example.com/archive.zip README.txt
+
+# Choose the block size and show HTTP statistics on stderr
+unzip-http -block-mib 8 -stats https://example.com/archive.zip data.bin
 
 # Extract multiple files
 unzip-http https://example.com/archive.zip file1.txt file2.txt
@@ -51,7 +50,7 @@ unzip-http -f https://example.com/archive.zip docs/manual.pdf
 unzip-http -o https://example.com/archive.zip data.json
 ```
 
-### As a Library
+### Go API within the same package
 
 ```go
 package main
@@ -67,6 +66,8 @@ func main() {
     if err != nil {
         log.Fatal(err)
     }
+
+    defer rzf.Close()
 
     // List files
     files := rzf.List()
@@ -87,45 +88,23 @@ func main() {
         log.Fatal(err)
     }
     defer rc.Close()
-    
+
     // Read from rc...
 }
 ```
-
-## How It Works
-
-The tool uses HTTP range requests to:
-
-1. First, make a HEAD request to get the file size and verify range support
-2. Download only the last ~64KB of the ZIP file to read the Central Directory
-3. Parse the Central Directory to get file locations
-4. When extracting, download only the specific bytes for requested files
-
-This means that for a 1GB ZIP file, you might only download a few KB to list contents, or a few MB to extract a single small file.
 
 ## Options
 
 - `-l` - List files in remote .zip file (default if no filenames given)
 - `-f` - Recreate folder structure from .zip file when extracting (instead of extracting files to the current directory)
-- `-o` - Write files to stdout (if multiple files, concatenate them in zipfile order)
+- `-o` - Write files to stdout (patterns in command-line order, matches in ZIP order)
+- `-block-mib N` - Set read-ahead for compressed data to 1–32 MiB (default 4)
+- `-stats` - Print per-request transfer statistics to stderr
 
-## Comparison with Python Version
-
-This Go implementation provides the same core functionality as the original Python `unzip-http`:
-
-- ✅ HTTP range request support
-- ✅ List remote ZIP contents
-- ✅ Extract individual files
-- ✅ Wildcard pattern matching
-- ✅ Folder structure recreation
-- ✅ Stdout output
-- ✅ Library usage
-
-The Go version offers:
-- Better performance (compiled binary)
-- No runtime dependencies
-- Cross-platform single binary
-- Type safety
+Place options before the URL. A missing match or failed extraction returns a
+nonzero exit code. Extract untrusted archives into an empty directory without
+symlinks. When writing to disk, the CLI creates private files and replaces an
+existing file only after the new entry has been read successfully.
 
 ## Examples
 
