@@ -34,7 +34,7 @@ unzip-http -l https://example.com/archive.zip
 # Extract with 4 MiB blocks by default
 unzip-http https://example.com/archive.zip README.txt
 
-# Choose the block size and show HTTP statistics on stderr
+# Choose the block size and log file progress, speed and HTTP requests
 unzip-http -block-mib 8 -stats https://example.com/archive.zip data.bin
 
 # Extract multiple files
@@ -99,7 +99,20 @@ func main() {
 - `-f` - Recreate folder structure from .zip file when extracting (instead of extracting files to the current directory)
 - `-o` - Write files to stdout (patterns in command-line order, matches in ZIP order)
 - `-block-mib N` - Set read-ahead for compressed data to 1–32 MiB (default 4)
-- `-stats` - Print per-request transfer statistics to stderr
+- `-stats` - Log file progress, speed and individual HTTP requests to stderr
+
+When extracting to disk in a terminal, the progress line updates about once a
+second as bytes arrive. Each entry has its own percentage based on compressed
+size. The last line shows the average transfer rate after successful extraction.
+
+```text
+Extracting folder/random.bin...
+ 41.6%  319.95 KiB / 768.23 KiB  269.30 KiB/s
+100.0%  768.23 KiB / 768.23 KiB  avg 257.60 KiB/s
+```
+
+Use `-stats` to keep progress in redirected logs or with `-o`. The extracted
+bytes and the logs use separate streams.
 
 Place options before the URL. A missing match or failed extraction returns a
 nonzero exit code. Extract untrusted archives into an empty directory without

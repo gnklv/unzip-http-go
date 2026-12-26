@@ -33,7 +33,13 @@ A socket read with no progress for two minutes times out.
 
 Use `-stats` to see each completed GET, elapsed time, speed and cumulative
 bytes on stderr. These sizes refer to compressed archive bytes, including ZIP
-metadata. Use `-block-mib N` to select an integer from 1 to 32. Larger windows
+metadata. The per-file percentage includes cached payload bytes and excludes
+ZIP headers and trailing descriptors. Speed samples count newly received
+payload bytes during the latest interval. The final average covers the time
+from opening the entry to successful extraction. Entries served entirely from
+the initial probe display `cached`. A zero-length payload displays `empty`.
+
+Use `-block-mib N` to select an integer from 1 to 32. Larger windows
 reduce round trips but consume more memory and delay the first bytes of output.
 
 ## Verification

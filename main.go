@@ -19,7 +19,7 @@ func run() int {
 	recreateStructure := flag.Bool("f", false, "Recreate the folder structure of the ZIP")
 	writeStdout := flag.Bool("o", false, "Write extracted data to stdout")
 	blockMiB := flag.Int("block-mib", defaultBlockMiB, fmt.Sprintf("Read-ahead size in MiB (1-%d)", maxBlockMiB))
-	showStats := flag.Bool("stats", false, "Print HTTP block sizes and speeds to stderr")
+	showStats := flag.Bool("stats", false, "Show download progress, speed and HTTP requests on stderr")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage: unzip-http [options] <url> [filenames...]")
 		flag.PrintDefaults()
@@ -87,14 +87,19 @@ func extractFiles(rzf *RemoteZipFile, pattern string, recreateStructure, writeSt
 	return nil
 }
 
-func extractFile(rzf *RemoteZipFile, f *zip.File, recreateStructure, writeStdout bool) error {
+func extractFile(rzf *RemoteZipFile, f *zip.File, recreateStructure, writeStdout bool) (err error) {
 	rc, err := rzf.openFile(f)
 	if err != nil {
 		return err
 	}
 	defer rc.Close()
+	rzf.source.beginProgress(int64(f.CompressedSize64), writeStdout)
+	defer func() { rzf.source.endProgress(err == nil) }()
 	if writeStdout {
-		_, err := io.Copy(os.Stdout, rc)
+		if rzf.source.stats != nil {
+			fmt.Fprintf(rzf.source.stats, "Extracting %s...\n", f.Name)
+		}
+		_, err = io.Copy(os.Stdout, rc)
 		return err
 	}
 	output := filepath.FromSlash(f.Name)

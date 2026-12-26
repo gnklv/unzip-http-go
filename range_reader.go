@@ -25,6 +25,7 @@ type remoteReaderAt struct {
 	aheadStart, aheadEnd int64
 	requests             int
 	bytesRead            int64
+	progress             *downloadProgress
 }
 
 // A hint only. Reads outside the active entry still work, with less read-ahead.
@@ -78,10 +79,16 @@ func (r *remoteReaderAt) fill(off int64) error {
 	r.requests++
 	r.bytesRead += length
 	if r.stats != nil {
-		seconds := time.Since(started).Seconds()
-		fmt.Fprintf(r.stats, "GET %d: %d bytes in %.2fs (%.2f MiB/s), total %.2f MiB\n",
-			r.requests, length, seconds,
-			float64(length)/mib/seconds, float64(r.bytesRead)/mib)
+		elapsed := time.Since(started)
+		suffix := ""
+		if p := r.progress; p != nil {
+			p.clear()
+			if p.cached+p.received < p.total {
+				suffix = fmt.Sprintf(", file %.1f%%", p.percent())
+			}
+		}
+		fmt.Fprintf(r.stats, "GET %d: %d bytes in %.2fs (%s), total %s%s\n",
+			r.requests, length, elapsed.Seconds(), speed(length, elapsed), size(r.bytesRead), suffix)
 	}
 	return nil
 }
@@ -111,6 +118,10 @@ func (r *remoteReaderAt) readRange(off int64, buf []byte) error {
 	if resp.ContentLength >= 0 && resp.ContentLength != int64(len(buf)) {
 		return fmt.Errorf("unexpected Content-Length %d, want %d", resp.ContentLength, len(buf))
 	}
-	_, err = io.ReadFull(resp.Body, buf)
+	var body io.Reader = resp.Body
+	if r.progress != nil && off >= r.aheadStart && off < r.aheadEnd {
+		body = io.TeeReader(body, r.progress)
+	}
+	_, err = io.ReadFull(body, buf)
 	return err
 }
